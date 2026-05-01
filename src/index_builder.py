@@ -15,9 +15,11 @@ import json
 import queue
 import threading
 import time
+from datetime import datetime
 from typing import List, Dict, Tuple, Optional
 
 import faiss
+import numpy as np
 from rank_bm25 import BM25Okapi
 from src.embedder import SentenceTransformer
 
@@ -25,19 +27,100 @@ from src.preprocessing.chunking import DocumentChunker, ChunkConfig
 from src.preprocessing.extraction import extract_sections_from_markdown
 
 # ----- runtime parallelism knobs (avoid oversubscription) -----
-os.environ["TOKENIZERS_PARALLELISM"] = "false"
-os.environ["OMP_NUM_THREADS"] = "1"
-os.environ["OPENBLAS_NUM_THREADS"] = "1"
-os.environ["MKL_NUM_THREADS"] = "1"
-os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
-os.environ["NUMEXPR_NUM_THREADS"] = "1"
+# os.environ["TOKENIZERS_PARALLELISM"] = "false"
+# os.environ["OMP_NUM_THREADS"] = "1"
+# os.environ["OPENBLAS_NUM_THREADS"] = "1"
+# os.environ["MKL_NUM_THREADS"] = "1"
+# os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+# os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
 # Default keywords to exclude sections
 DEFAULT_EXCLUSION_KEYWORDS = ['questions', 'exercises', 'summary', 'references']
 
 # Producer-consumer pipeline configuration
-EMBEDDING_BATCH_SIZE = 8  # Chunks per embedding batch
-MAX_QUEUE_SIZE = 100  # Maximum chunks in queue before producer waits
+EMBEDDING_BATCH_SIZE = 1024  # Chunks per embedding batch
+MAX_QUEUE_SIZE = 4000  # Maximum chunks in queue before producer waits
+
+
+def _ensure_artifacts_dir(artifacts_dir: pathlib.Path) -> pathlib.Path:
+    artifacts_dir = pathlib.Path(artifacts_dir)
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    return artifacts_dir
+
+
+def _checkpoint_path(artifacts_dir: pathlib.Path, index_prefix: str) -> pathlib.Path:
+    return pathlib.Path(artifacts_dir) / f"{index_prefix}_checkpoint.json"
+
+
+def _build_log_path(artifacts_dir: pathlib.Path, index_prefix: str) -> pathlib.Path:
+    return pathlib.Path(artifacts_dir) / f"{index_prefix}_build.log"
+
+
+def _write_json_atomic(target_path: pathlib.Path, data: Dict) -> None:
+    temp_path = target_path.with_suffix(target_path.suffix + ".tmp")
+    with open(temp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(temp_path, target_path)
+
+
+def _save_pickle_atomic(path: pathlib.Path, obj: object) -> None:
+    temp_path = path.parent / f"{path.name}.tmp"
+    with open(temp_path, "wb") as f:
+        pickle.dump(obj, f)
+    os.replace(temp_path, path)
+
+
+def _write_build_log(artifacts_dir: pathlib.Path, index_prefix: str, event: str, details: Optional[Dict] = None) -> None:
+    artifacts_dir = _ensure_artifacts_dir(artifacts_dir)
+    log_path = _build_log_path(artifacts_dir, index_prefix)
+    details = details or {}
+    line = f"{datetime.now().isoformat()} {event} {json.dumps(details, default=str)}\n"
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(line)
+
+
+def load_checkpoint(path: pathlib.Path) -> Dict[str, object]:
+    if not path.exists():
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def save_checkpoint(artifacts_dir: pathlib.Path, index_prefix: str, stage: str, details: Optional[Dict] = None) -> None:
+    artifacts_dir = _ensure_artifacts_dir(artifacts_dir)
+    checkpoint_path = _checkpoint_path(artifacts_dir, index_prefix)
+    checkpoint = load_checkpoint(checkpoint_path)
+    checkpoint["stage"] = stage
+    checkpoint["updated_at"] = datetime.now().isoformat()
+    checkpoint.setdefault("history", []).append({
+        "stage": stage,
+        "timestamp": checkpoint["updated_at"],
+        "details": details or {}
+    })
+    if details:
+        checkpoint.update(details)
+    _write_json_atomic(checkpoint_path, checkpoint)
+    _write_build_log(artifacts_dir, index_prefix, f"checkpoint:{stage}", details)
+
+
+def _load_pickle(path: pathlib.Path):
+    with open(path, "rb") as f:
+        return pickle.load(f)
+
+
+def _load_json(path: pathlib.Path):
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _save_numpy_atomic(path: pathlib.Path, array: np.ndarray) -> None:
+    temp_path = pathlib.Path(str(path) + ".tmp")
+    np.save(str(temp_path), array)
+    temp_npy = pathlib.Path(str(temp_path) + ".npy")
+    os.replace(temp_npy, path)
 
 # ------------------------ Producer-Consumer Pipeline ------------------------
 
@@ -118,6 +201,8 @@ def chunking_producer(
             if c["heading"] == "Introduction":
                 continue
             
+            current_safe_id = len(all_chunks)
+            
             meta = {
                 "filename": markdown_file,
                 "mode": chunk_config.to_string(),
@@ -127,7 +212,7 @@ def chunking_producer(
                 "section_path": full_section_path,
                 "text_preview": clean_chunk[:100],
                 "page_numbers": sorted(list(chunk_pages)),
-                "chunk_id": total_chunks + sub_chunk_id
+                "chunk_id": current_safe_id
             }
             
             if use_headings:
@@ -141,8 +226,8 @@ def chunking_producer(
             sources.append(markdown_file)
             metadata.append(meta)
             
-            task = ChunkTask(total_chunks + sub_chunk_id, final_chunk, meta)
-            task_queue.put(task, block=True)  # Block if queue is full
+            task = ChunkTask(current_safe_id, final_chunk, meta) 
+            task_queue.put(task, block=True)
         
         total_chunks += len(sub_chunks)
     
@@ -157,27 +242,49 @@ def chunking_producer(
 def embedding_consumer(
     task_queue: queue.Queue,
     result_queue: queue.Queue,
-    embedder: SentenceTransformer,
+    embedding_model_path: str,
     worker_id: int
 ):
-    """Consumer thread: takes chunks from queue and generates embeddings."""
+    """Consumer thread: Micro-batches chunks"""
+    
+    embedder = SentenceTransformer(embedding_model_path)
+    
     while True:
-        task = task_queue.get()
-        if task is None:  # End signal
-            task_queue.put(None)  # Put it back for other consumers
+        batch_tasks = []
+        
+        first_task = task_queue.get()
+        if first_task is None:
+            task_queue.put(None)
             break
+        batch_tasks.append(first_task)
+        
+        while len(batch_tasks) < EMBEDDING_BATCH_SIZE:
+            try:
+                next_task = task_queue.get_nowait() 
+                if next_task is None:
+                    task_queue.put(None)
+                    break
+                batch_tasks.append(next_task)
+            except queue.Empty:
+                break
+                
+        texts_to_embed = [t.text for t in batch_tasks]
         
         try:
-            embedding = embedder.encode([task.text], batch_size=1)[0].tolist()
-            result = EmbeddingResult(task.chunk_id, embedding)
-            result_queue.put(result, block=True)
+            embeddings = embedder.encode(texts_to_embed, batch_size=len(texts_to_embed))
+            
+            for i, task in enumerate(batch_tasks):
+                result = EmbeddingResult(task.chunk_id, embeddings[i].tolist())
+                result_queue.put(result, block=True)
+                
         except Exception as e:
-            print(f"Worker {worker_id}: Error embedding chunk {task.chunk_id}: {e}")
-            zero_embedding = [0.0] * embedder.embedding_dimension
-            result = EmbeddingResult(task.chunk_id, zero_embedding)
-            result_queue.put(result, block=True)
+            print(f"Worker {worker_id}: Error embedding batch: {e}")
+            zero_embedding = [0.0] * embedder.get_sentence_embedding_dimension()
+            for task in batch_tasks:
+                result_queue.put(EmbeddingResult(task.chunk_id, zero_embedding), block=True)
         
-        task_queue.task_done()
+        for _ in batch_tasks:
+            task_queue.task_done()
 
 def collect_results(result_queue: queue.Queue, num_chunks: int) -> List[List[float]]:
     """Collect embedding results and return in correct order."""
@@ -199,18 +306,16 @@ def run_producer_consumer_pipeline(
     sections: List[Dict],
     chunker: DocumentChunker,
     chunk_config: ChunkConfig,
-    embedder: SentenceTransformer,
+    embedding_model_path: str, # Changed from embedder: SentenceTransformer
     use_headings: bool,
     markdown_file: str,
     num_embedding_workers: int = 4
 ) -> Tuple[List[str], List[str], List[Dict], Dict, List[List[float]]]:
     """
     Run the producer-consumer pipeline for chunking and embedding.
-    
-    Returns: (chunks, sources, metadata, page_map, embeddings)
     """
     task_queue = queue.Queue(maxsize=MAX_QUEUE_SIZE)
-    result_queue = queue.Queue(maxsize=MAX_QUEUE_SIZE * 2)
+    result_queue = queue.Queue(maxsize = 0)
     
     producer_result = {}
     def producer_wrapper():
@@ -232,7 +337,7 @@ def run_producer_consumer_pipeline(
     for i in range(num_embedding_workers):
         thread = threading.Thread(
             target=embedding_consumer,
-            args=(task_queue, result_queue, embedder, i),
+            args=(task_queue, result_queue, embedding_model_path, i),
             daemon=True
         )
         thread.start()
@@ -268,198 +373,116 @@ def build_index(
     use_pipeline: bool = True,
     num_embedding_workers: int = 4
 ) -> None:
-    """
-    Extract sections, chunk, embed, and build both FAISS and BM25 indexes.
-    """
-    all_chunks: List[str] = []
-    sources: List[str] = []
-    metadata: List[Dict] = []
+    artifacts_dir = _ensure_artifacts_dir(pathlib.Path(artifacts_dir))
+    checkpoint_path = _checkpoint_path(artifacts_dir, index_prefix)
+    checkpoint = load_checkpoint(checkpoint_path)
+    stage = checkpoint.get("stage", "start")
 
-    # Extract sections from markdown. Exclude some with certain keywords.
-    sections = extract_sections_from_markdown(
-        markdown_file,
-        exclusion_keywords=DEFAULT_EXCLUSION_KEYWORDS
-    )
+    chunk_path = artifacts_dir / f"{index_prefix}_chunks.pkl"
+    sources_path = artifacts_dir / f"{index_prefix}_sources.pkl"
+    meta_path = artifacts_dir / f"{index_prefix}_meta.pkl"
+    page_map_path = artifacts_dir / f"{index_prefix}_page_to_chunk_map.json"
+    embeddings_path = artifacts_dir / f"{index_prefix}_embeddings.npy"
+    faiss_path = artifacts_dir / f"{index_prefix}.faiss"
+    bm25_path = artifacts_dir / f"{index_prefix}_bm25.pkl"
 
-    if use_pipeline:
-        print(f"Using producer-consumer pipeline with {num_embedding_workers} embedding workers...")
-        embedder = SentenceTransformer(embedding_model_path)
-        
-        all_chunks, sources, metadata, final_map, embeddings_list = run_producer_consumer_pipeline(
-            sections, chunker, chunk_config, embedder, use_headings, 
-            markdown_file, num_embedding_workers
-        )
-        
-        import numpy as np
-        embeddings = np.array(embeddings_list, dtype=np.float32)
-        
-        output_file = artifacts_dir / f"{index_prefix}_page_to_chunk_map.json"
-        temp_output_file = artifacts_dir / f"{index_prefix}_page_to_chunk_map.json.tmp"
-        with open(temp_output_file, "w") as f:
-            json.dump(final_map, f, indent=2)
-        os.rename(temp_output_file, output_file)
-        print(f"Saved page to chunk ID map: {output_file}")
+    _write_build_log(artifacts_dir, index_prefix, "build_started", {"stage": stage})
+
+    # Early exit if completely done
+    if stage == "artifacts_saved" and faiss_path.exists() and bm25_path.exists():
+        print(f"Checkpoint indicates complete index; skipping build for {index_prefix}.")
+        return
+
+    # ---------------------------------------------------------
+    # STATE 1: Load or Generate Chunks & Embeddings
+    # ---------------------------------------------------------
+    all_chunks = []
+    embeddings = None
+
+    # Try to load existing data from disk
+    if chunk_path.exists() and embeddings_path.exists():
+        print("Loading saved chunks and embeddings from disk...")
+        all_chunks = _load_pickle(chunk_path)
+        embeddings = np.load(str(embeddings_path), allow_pickle=False)
         
     else:
-        print("Using legacy sequential processing...")
-        all_chunks: List[str] = []
-        sources: List[str] = []
-        metadata: List[Dict] = []
+        print("Extracting sections from markdown...")
+        sections = extract_sections_from_markdown(markdown_file, exclusion_keywords=DEFAULT_EXCLUSION_KEYWORDS)
 
-        page_to_chunk_ids = {}
-        current_page = 1
-        total_chunks = 0
-        heading_stack = []
-
-        for i, c in enumerate(sections):
-            current_level = c.get('level', 1)
-
-            chapter_num = c.get('chapter', 0)
-
-            while heading_stack and heading_stack[-1][0] >= current_level:
-                heading_stack.pop()
-            
-            if c['heading'] != "Introduction":
-                heading_stack.append((current_level, c['heading']))
-
-            path_list = [h[1] for h in heading_stack]
-            full_section_path = " ".join(path_list)
-            full_section_path = f"Chapter {chapter_num} " + full_section_path
-
-            sub_chunks = chunker.chunk(c['content'])
-
-            page_pattern = re.compile(r'--- Page (\d+) ---')
-
-            for sub_chunk_id, sub_chunk in enumerate(sub_chunks):
-                chunk_pages = set()
-
-                fragments = page_pattern.split(sub_chunk)
-
-                if fragments[0].strip():
-                    page_to_chunk_ids.setdefault(current_page, set()).add(total_chunks+sub_chunk_id)
-                    chunk_pages.add(current_page)
-
-                for i in range(1, len(fragments), 2):
-                    try:
-                        new_page = int(fragments[i]) + 1
-
-                        if fragments[i+1].strip():
-                            page_to_chunk_ids.setdefault(new_page, set()).add(total_chunks + sub_chunk_id)
-                            chunk_pages.add(new_page)
-                        
-                        current_page = new_page
-
-                    except (IndexError, ValueError):
-                        continue
-
-                clean_chunk = re.sub(page_pattern, '', sub_chunk).strip()
-                
-                if c["heading"] == "Introduction":
-                    continue
-                
-                meta = {
-                    "filename": markdown_file,
-                    "mode": chunk_config.to_string(),
-                    "char_len": len(clean_chunk),
-                    "word_len": len(clean_chunk.split()),
-                    "section": c['heading'],
-                    "section_path": full_section_path,
-                    "text_preview": clean_chunk[:100],
-                    "page_numbers": sorted(list(chunk_pages)),
-                    "chunk_id": total_chunks + sub_chunk_id
-                }
-
-                if use_headings:
-                    chunk_prefix = (
-                        f"Description: {full_section_path} "
-                        f"Content: "
-                    )
-                else:
-                    chunk_prefix = ""
-
-                all_chunks.append(chunk_prefix+clean_chunk)
-                sources.append(markdown_file)
-                metadata.append(meta)
-
-            total_chunks += len(sub_chunks)
-
-        final_map = {}
-        for page, id_set in page_to_chunk_ids.items():
-            final_map[page] = sorted(list(id_set))
-
-        print(f"Embedding {len(all_chunks):,} chunks with {pathlib.Path(embedding_model_path).stem} ...")
-        embedder = SentenceTransformer(embedding_model_path)
-
-        if use_multiprocessing:
-            print("Starting multi-process pool for embeddings...")
-            pool = embedder.start_multi_process_pool(workers=4)
-            try:
-                embeddings = embedder.encode_multi_process(
-                    all_chunks, 
-                    pool, 
-                    batch_size=32
-                )
-            finally:
-                embedder.stop_multi_process_pool(pool)
-        else:
-            embeddings = embedder.encode(
-                all_chunks, 
-                batch_size=8, 
-                show_progress_bar=True,
-                convert_to_numpy=True 
+        if use_pipeline:
+            print(f"Executing Multi-GPU Pipeline with {num_embedding_workers} workers...")
+            all_chunks, sources, metadata, final_map, embeddings_list = run_producer_consumer_pipeline(
+                sections, chunker, chunk_config, embedding_model_path, use_headings, markdown_file, num_embedding_workers
             )
+            embeddings = np.array(embeddings_list, dtype=np.float32)
+            
+        else:
+            print("Executing Legacy Sequential Generation...")
+            temp_queue = queue.Queue()
+            all_chunks, sources, metadata, final_map = chunking_producer(
+                sections, chunker, chunk_config, temp_queue, use_headings, markdown_file
+            )
+            while not temp_queue.empty(): temp_queue.get_nowait()
+            
+            print(f"Embedding {len(all_chunks):,} chunks...")
+            embedder = SentenceTransformer(embedding_model_path)
+            if use_multiprocessing:
+                pool = embedder.start_multi_process_pool(workers=4)
+                try:
+                    embeddings = embedder.encode_multi_process(all_chunks, pool, batch_size=EMBEDDING_BATCH_SIZE)
+                finally:
+                    embedder.stop_multi_process_pool(pool)
+            else:
+                embeddings = embedder.encode(all_chunks, batch_size=EMBEDDING_BATCH_SIZE, convert_to_numpy=True)
 
-    # Save page-to-chunk map (only if not using pipeline, as pipeline handles this)
-    if not use_pipeline:
-        output_file = artifacts_dir / f"{index_prefix}_page_to_chunk_map.json"
-        temp_output_file = artifacts_dir / f"{index_prefix}_page_to_chunk_map.json.tmp"
-        with open(temp_output_file, "w") as f:
-            json.dump(final_map, f, indent=2)
-        os.rename(temp_output_file, output_file)
-        print(f"Saved page to chunk ID map: {output_file}")
+        # Save all base artifacts atomically
+        print("Saving chunks and embeddings to disk...")
+        _save_pickle_atomic(chunk_path, all_chunks)
+        _save_pickle_atomic(sources_path, sources)
+        _save_pickle_atomic(meta_path, metadata)
+        _write_json_atomic(page_map_path, final_map)
+        _save_numpy_atomic(embeddings_path, embeddings) # Saved BEFORE checkpointing!
 
-    # Step 3: Build FAISS index
-    print(f"Building FAISS index for {len(all_chunks):,} chunks...")
-    dim = embeddings.shape[1]
-    index = faiss.IndexFlatL2(dim)
-    index.add(embeddings)
-    
-    # Atomic write: write to temporary file first, then rename
-    temp_faiss_path = artifacts_dir / f"{index_prefix}.faiss.tmp"
-    final_faiss_path = artifacts_dir / f"{index_prefix}.faiss"
-    faiss.write_index(index, str(temp_faiss_path))
-    os.rename(temp_faiss_path, final_faiss_path)
-    print(f"FAISS Index built successfully: {index_prefix}.faiss")
+        save_checkpoint(artifacts_dir, index_prefix, "embeddings_created")
 
-    # Step 4: Build BM25 index
-    print(f"Building BM25 index for {len(all_chunks):,} chunks...")
-    tokenized_chunks = [preprocess_for_bm25(chunk) for chunk in all_chunks]
-    bm25_index = BM25Okapi(tokenized_chunks)
-    temp_bm25_path = artifacts_dir / f"{index_prefix}_bm25.pkl.tmp"
-    final_bm25_path = artifacts_dir / f"{index_prefix}_bm25.pkl"
-    with open(temp_bm25_path, "wb") as f:
-        pickle.dump(bm25_index, f)
-    os.rename(temp_bm25_path, final_bm25_path)
-    print(f"BM25 Index built successfully: {index_prefix}_bm25.pkl")
+    # ---------------------------------------------------------
+    # STATE 2: Build FAISS
+    # ---------------------------------------------------------
+    if not faiss_path.exists():
+        print(f"Building FAISS index for {len(all_chunks):,} chunks...")
+        dim = embeddings.shape[1]
+        index = faiss.IndexFlatL2(dim)
+        index.add(embeddings)
 
-    # Step 5: Dump index artifacts
-    temp_chunks_path = artifacts_dir / f"{index_prefix}_chunks.pkl.tmp"
-    final_chunks_path = artifacts_dir / f"{index_prefix}_chunks.pkl"
-    with open(temp_chunks_path, "wb") as f:
-        pickle.dump(all_chunks, f)
-    os.rename(temp_chunks_path, final_chunks_path)
-    
-    temp_sources_path = artifacts_dir / f"{index_prefix}_sources.pkl.tmp"
-    final_sources_path = artifacts_dir / f"{index_prefix}_sources.pkl"
-    with open(temp_sources_path, "wb") as f:
-        pickle.dump(sources, f)
-    os.rename(temp_sources_path, final_sources_path)
-    
-    temp_meta_path = artifacts_dir / f"{index_prefix}_meta.pkl.tmp"
-    final_meta_path = artifacts_dir / f"{index_prefix}_meta.pkl"
-    with open(temp_meta_path, "wb") as f:
-        pickle.dump(metadata, f)
-    os.rename(temp_meta_path, final_meta_path)
+        temp_faiss_path = artifacts_dir / f"{index_prefix}.faiss.tmp"
+        faiss.write_index(index, str(temp_faiss_path))
+        os.replace(temp_faiss_path, faiss_path)
+        print(f"FAISS Index built successfully.")
+        save_checkpoint(artifacts_dir, index_prefix, "faiss_saved")
+    else:
+        print(f"FAISS already exists, skipping...")
+
+    # ---------------------------------------------------------
+    # STATE 3: Build BM25
+    # ---------------------------------------------------------
+    if not bm25_path.exists():
+        print(f"Building BM25 index for {len(all_chunks):,} chunks...")
+        tokenized_chunks = [preprocess_for_bm25(chunk) for chunk in all_chunks]
+        bm25_index = BM25Okapi(tokenized_chunks)
+        
+        temp_bm25_path = artifacts_dir / f"{index_prefix}_bm25.pkl.tmp"
+        with open(temp_bm25_path, "wb") as f:
+            pickle.dump(bm25_index, f)
+        os.replace(temp_bm25_path, bm25_path)
+        print(f"BM25 Index built successfully.")
+        save_checkpoint(artifacts_dir, index_prefix, "bm25_saved")
+    else:
+        print(f"BM25 already exists, skipping...")
+
+    # ---------------------------------------------------------
+    # COMPLETE
+    # ---------------------------------------------------------
+    save_checkpoint(artifacts_dir, index_prefix, "artifacts_saved")
     print(f"Saved all index artifacts with prefix: {index_prefix}")
 
 # ------------------------ Helper functions ------------------------------
